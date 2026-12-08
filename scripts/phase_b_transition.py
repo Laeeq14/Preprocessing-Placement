@@ -89,6 +89,7 @@ def run_transition(image_bytes: bytes, n_per_step: int, out_path: str):
             decision = data.get("decision", "unknown")
             pol = data.get("policy", {})
             bw_est = pol.get("bw_kbps", 0.0)
+            probed = bool(data.get("probed", False))
 
             switched = (last_decision is not None and decision != last_decision)
             if switched:
@@ -96,6 +97,7 @@ def run_transition(image_bytes: bytes, n_per_step: int, out_path: str):
                 switch_tag = f" *** SWITCH ({last_decision} -> {decision}) ***"
             else:
                 switch_tag = ""
+            probe_tag = " [PROBE]" if probed else ""
             last_decision = decision
 
             row = {
@@ -109,6 +111,8 @@ def run_transition(image_bytes: bytes, n_per_step: int, out_path: str):
                 "bytes_transferred": data.get("bytes_transferred", 0),
                 "src_cost_s": pol.get("src_cost_s", 0.0),
                 "dst_cost_s": pol.get("dst_cost_s", 0.0),
+                "probed": probed,
+                "probe_time_s": data.get("probe_time_s", 0.0),
                 "switched": switched,
             }
             rows.append(row)
@@ -116,7 +120,7 @@ def run_transition(image_bytes: bytes, n_per_step: int, out_path: str):
             print(
                 f"  Req {global_seq:>2d} | Step {step_idx} [{i+1:>2d}/{n_per_step}] | "
                 f"BW target={bw_kbps:>5d}k | est={bw_est:>5.0f}k | "
-                f"decision={decision:<16s} | lat={latency*1000:>6.1f}ms{switch_tag}"
+                f"decision={decision:<16s} | lat={latency*1000:>6.1f}ms{probe_tag}{switch_tag}"
             )
 
     clear_bandwidth()
@@ -135,7 +139,7 @@ def run_transition(image_bytes: bytes, n_per_step: int, out_path: str):
 def main():
     parser = argparse.ArgumentParser(description="Phase B adaptive transition test")
     parser.add_argument("--image", required=True, help="Path to test image")
-    parser.add_argument("--n-per-step", type=int, default=8, help="Requests per transition step")
+    parser.add_argument("--n-per-step", type=int, default=10, help="Requests per transition step")
     parser.add_argument("--out", default="results/phase_b_transition.csv", help="Output CSV")
     args = parser.parse_args()
 

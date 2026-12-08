@@ -140,6 +140,13 @@ async def infer(request: Request):
     })
 
 
+@app.post("/probe")
+async def probe(request: Request):
+    """Lightweight sink endpoint for source-side bandwidth probing."""
+    body = await request.body()
+    return {"status": "ok", "bytes": len(body)}
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "destination"}

@@ -75,9 +75,12 @@ policy = PlacementPolicy(
     pipeline=os.getenv("PIPELINE", "phase_b"),
     switching_margin=float(os.getenv("SWITCHING_MARGIN", "0.05")),
     ema_alpha=float(os.getenv("EMA_ALPHA", "0.3")),
+    ema_alpha_down=float(os.getenv("EMA_ALPHA_DOWN", "0.75")),
+    probe_interval=int(os.getenv("PROBE_INTERVAL", "5")),
 )
 _policy_warmed = False
 _WARMUP_IMAGES = int(os.getenv("WARMUP_IMAGES", "2"))
+PROBE_BYTES = int(os.getenv("PROBE_BYTES", "131072"))  # 128 KB probe exceeds TBF burst
 
 
 def _warm_policy_once() -> None:
@@ -156,6 +159,32 @@ def tensor_to_bytes(t: torch.Tensor) -> bytes:
     return buf.getvalue()
 
 
+def _send_bw_probe() -> tuple[bool, float]:
+    """Send a fixed-size payload to destination /probe to refresh BW estimate."""
+    payload = b"\x00" * PROBE_BYTES
+    t0 = time.perf_counter()
+    try:
+        resp = requests.post(
+            f"{DEST_URL}/probe",
+            data=payload,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=30,
+        )
+        elapsed = time.perf_counter() - t0
+        if resp.status_code == 200 and elapsed > 0.001:
+            policy.update_bandwidth(PROBE_BYTES, elapsed, is_probe=True)
+            logger.info(
+                "[probe] %d B in %.4fs (%.1f Kbps)",
+                PROBE_BYTES,
+                elapsed,
+                (PROBE_BYTES / elapsed) / 125,
+            )
+            return True, elapsed
+    except Exception as exc:
+        logger.warning("[probe] Bandwidth probe failed: %s", exc)
+    return False, 0.0
+
+
 def _post_to_dest(path: str, data: bytes, headers: dict) -> dict:
     """Send payload to destination and return parsed JSON."""
     t0 = time.perf_counter()
@@ -191,10 +220,11 @@ async def process_image(
     """
     t_start = time.perf_counter()
 
-    # --- Load image ---
+    # --- Validate image header without full pixel decode on throttled source ---
     raw_bytes = await file.read()
     try:
-        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        with Image.open(io.BytesIO(raw_bytes)) as _hdr:
+            _ = _hdr.size
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image: {exc}")
 
@@ -208,10 +238,17 @@ async def process_image(
 
     # Preprocessed payload size estimate
     preprocessed_size = None if policy.pipeline == "phase_b" else TENSOR_BYTES
-
-    # Compute cost model predictions for both paths
-    cost_src, cost_dst, bw_est = policy.estimate(raw_size, preprocessed_size)
     source_label = "source_thumbnail" if policy.pipeline == "phase_b" else "source"
+
+    # Periodic lightweight bandwidth probe when stuck on tiny thumbnails
+    probed = False
+    probe_time_s = 0.0
+    if mode == "adaptive" and policy.should_probe():
+        policy.mark_probed()
+        probed, probe_time_s = _send_bw_probe()
+
+    # Compute cost model predictions for both paths (after any probe update)
+    cost_src, cost_dst, bw_est = policy.estimate(raw_size, preprocessed_size)
 
     # --- Adaptive decision / Mode assignment ---
     if mode == "adaptive":
@@ -330,6 +367,8 @@ async def process_image(
         "transfer_time_s": transfer_time,
         "wire_time_s": wire_time,
         "total_time_s": total_time,
+        "probed": probed,
+        "probe_time_s": probe_time_s,
         "policy": policy_meta,
         "destination": dest_result,
     })

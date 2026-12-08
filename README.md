@@ -7,8 +7,7 @@ CSCI 5144 Research Project. Does dynamically choosing where image preprocessing 
 | Phase | Workload | Result |
 |---|---|---|
 | **A** | COCO JPEGs -> full ResNet-18 preprocessing (output larger than input) | Destination wins at every bandwidth. No crossover exists. The cost model predicts wire time within -5.4% to +3.1%. |
-| **B** | 3000x1686 JPEG -> thumbnail (output smaller than input), source CPU throttled | Crossover found between 12.8 and 25.6 Mbps, consistent with the cost model prediction of ~15.3 Mbps. |
-| **Not yet done** | The live adaptive policy driving the thumbnail mode | See [Next steps](#next-steps). |
+| **B** | 720p–4K JPEGs -> thumbnail (9×–227× compression), source CPU throttled (`0.1` / `0.2`) | Crossover confirmed (`~8.18 Mbps` live on `medium.jpg` at `0.1` CPU, `n=20`; `14–25.6 Mbps` at `0.2` CPU). Live adaptive policy tracks crossovers across 10 BWs and switches both ways (up on probe, down in 1 request). |
 
 ## Contents
 
@@ -52,12 +51,16 @@ Preprocess_Placement/
 │   ├── measure_timing.py            # Phase B: per-role timing JSON
 │   ├── compute_bw_star.py           # Phase B: offline crossover (BW*) computation
 │   ├── sign_check.py                # Phase B: endpoint sanity check
-│   ├── phase_b_sweep.py             # Phase B: end-to-end bandwidth sweep
+│   ├── phase_b_sweep.py             # Phase B: end-to-end bandwidth sweep (localized n=20 default)
 │   ├── phase_b_transition.py        # Phase B: dynamic bandwidth transition experiment
+│   ├── prepare_phase_b_dataset.py   # Phase B: multi-res / multi-quality image preparation
+│   ├── characterize_phase_b_dataset.py # Phase B: batch isolated timing & BW* across images/CPUs
+│   ├── run_phase_b_matrix.py        # Phase B: multi-image & multi-CPU-quota sweep runner
+│   ├── test_phase_b_policy.py       # Unit tests for PlacementPolicy & sweep helpers
 │   └── plot_phase_b_results.py      # Phase B: high-resolution presentation plots
 ├── data/
 │   ├── images/                      # COCO val2017 JPEGs (Phase A)
-│   ├── phase_b/                     # High-resolution test image(s) (Phase B)
+│   ├── phase_b/                     # Multi-resolution & native 4K test JPEGs (Phase B)
 │   └── .cache/                      # Cached COCO annotation zip (auto-created)
 ├── results/                         # CSVs and plots
 ├── docker-compose.yml
@@ -262,13 +265,17 @@ The policy file is mounted into the source container at `/shared`:
 - **Constant tensor payload:** In Phase A source mode, `torch.save` of a 1x3x224x224 float32 tensor is a constant 603,292 bytes (589.2 KiB) regardless of input resolution. (This replaced an earlier `raw_size * 4` approximation.)
 - **Units:** `bandwidth_bps` is kept in bytes/s. Conversion to Kbps is `bandwidth_bps / 125`.
 - **Full source timing:** `t_preprocess_src` covers JPEG decode, RGB conversion, and all transforms.
-- **No per-image probe:** Priors are warmed once at service startup (`/profile` probe plus local synthetic trials), so each routing decision is O(1).
+- **No per-image probe, periodic lightweight probe:** Priors are warmed once at service startup (`/profile` probe plus baseline defaults), so each routing decision is O(1). When stuck on `source_thumbnail` for `probe_interval = 5` consecutive requests, a `128 KB` payload is sent to `POST /probe` on destination to detect upward bandwidth jumps without waiting for a full JPEG transfer.
+- **TBF burst guard:** Small payloads (`< 100 KB`) that drain within `30 ms` inside `tc-tbf`'s token-bucket burst buffer are ignored for upward bandwidth updates so they cannot inject false 30–47 Mbps spikes.
+- **Asymmetric / sharp-drop EMA:** Downward bandwidth observations adapt faster (`ema_alpha_down = 0.75`, and `sharp_drop_alpha = 0.9` when `speed < 0.5 × EMA`) so sudden link degradation triggers switch-back within 1 request instead of stalling.
 - **Hysteresis:** A 5% switching margin (`SWITCHING_MARGIN = 0.05`) is applied to the current side to prevent thrashing.
 
 | Variable | Default | Description |
 |---|---|---|
 | `SWITCHING_MARGIN` | `0.05` | How much cheaper the alternative must be before switching |
-| `EMA_ALPHA` | `0.3` | EMA smoothing factor (higher reacts faster) |
+| `EMA_ALPHA` | `0.3` | Upward EMA smoothing factor (higher reacts faster) |
+| `EMA_ALPHA_DOWN` | `0.75` | Downward EMA smoothing factor (faster reaction on link drops) |
+| `PROBE_INTERVAL` | `5` | Consecutive `source_thumbnail` decisions before a `128 KB` `/probe` |
 
 Inspect live policy state:
 
@@ -487,15 +494,15 @@ Expected total = wire + ~680 ms throttled source overhead + ~67 ms destination c
 
 | Dimension | Phase A | Phase B |
 |---|---|---|
-| **Input** | COCO JPEGs (~157 KB mean) | One 3000x1686 JPEG (1.41 MB) |
+| **Input** | COCO JPEGs (~157 KB mean) | 8 JPEGs: 720p–4K (`184 KB`–`4.84 MB`, Q60–Q95) |
 | **Source work** | Full ResNet pipeline | Decode + Resize(256) + JPEG re-encode |
-| **Source-path wire payload** | 589.2 KB tensor | 20.5 KB thumbnail |
-| **Destination-path wire payload** | ~157 KB JPEG | 1,409.8 KB JPEG |
-| **$\Delta B = B_{\text{dst}} - B_{\text{src}}$** | -432 KB (no crossover) | +1,389 KB (crossover exists) |
-| **BW*** | Undefined | 15,271 Kbps predicted at 0.1 CPU; measured between 12.8 and 25.6 Mbps |
-| **Source CPU** | Unthrottled | `--cpus=0.1` |
+| **Source-path wire payload** | 589.2 KB tensor | 17.6–21.3 KB thumbnail |
+| **Destination-path wire payload** | ~157 KB JPEG | 184 KB–4.84 MB JPEG (`1.41 MB` on `medium.jpg`) |
+| **$\Delta B = B_{\text{dst}} - B_{\text{src}}$** | -432 KB (no crossover) | +164 KB to +4.82 MB (crossover exists) |
+| **BW*** | Undefined | `~8.18 Mbps` live on `medium.jpg` (`0.1` CPU; `15.3 Mbps` isolated); `14–25.6 Mbps` at `0.2` CPU |
+| **Source CPU** | Unthrottled | `--cpus=0.1` and `--cpus=0.2` |
 | **torch.set_num_threads** | 2 | 1 |
-| **What was validated** | Infrastructure, shaper, cost model | Cost-model crossover |
+| **What was validated** | Infrastructure, shaper, cost model | Localized crossover, adaptive switching, multi-image/CPU scaling |
 
 ---
 
@@ -506,57 +513,82 @@ Expected total = wire + ~680 ms throttled source overhead + ~67 ms destination c
 | Claim | Evidence |
 |---|---|
 | When preprocessing expands data, adaptive placement offers nothing over fixed destination | Phase A: 100% destination decisions, <= +/-0.5% overhead, wire-time prediction within -5.4% to +3.1% |
-| When preprocessing compresses data, the best fixed placement flips with bandwidth | Phase B: source wins at <= 12.8 Mbps and destination wins at >= 25.6 Mbps |
-| The crossover can be predicted from isolated timings | BW* = 15.3 Mbps predicted vs ~16.9-19 Mbps measured (6 sweep points, all winners matched) |
+| When preprocessing compresses data, the best fixed placement flips with bandwidth | Phase B (`medium.jpg`, `0.1` CPU, $n=20$): source wins at $\le 6.4\text{ Mbps}$ (2.8× faster at 3.2 Mbps) and destination wins at $\ge 12.8\text{ Mbps}$ (2.8× faster at 51.1 Mbps) |
+| Offline isolated timings bound $BW^*$, while live service overhead shifts it downward | Isolated $BW^* = 15.3\text{ Mbps}$ vs. live empirical $1/BW$ crossover of **~8.18 Mbps** due to throttled FastAPI/HTTP overhead sharing the `0.1` CPU quota |
+| Probing + asymmetric EMA resolves slow switch-back and burst spikes | Transition trace (`3.2 -> 25.6 -> 3.2 Mbps`, $n=10$/step): immediate switch up on `[PROBE]` (Req 11) and 1-request switch-back on sharp drop (Req 22), 0 oscillations |
+| $BW^*$ scales with bytes-per-pixel and source CPU, not resolution alone | 8-image × 2-CPU matrix: doubling CPU (`0.1 -> 0.2`) shifts `medium.jpg` crossover from 8.18 Mbps into 14–25.6 Mbps; Q60→Q95 raises isolated $BW^*$ (10.0→25.8 Mbps); 40 MP `medium3` decode penalty pulls `0.1`-CPU $BW^*$ down to 3.78 Mbps |
 
 ### Adaptive policy validation (Phase B)
 
-The adaptive cost model was wired directly to the Phase B compressive workload with:
-- $B_{\text{src}} = \text{thumbnail bytes} \approx 20.5\text{ KB}$ and $B_{\text{dst}} = \text{raw JPEG bytes} \approx 1.41\text{ MB}$
-- $t_{\text{src}}$ tracking source thumbnail generation duration (decode + resize to 256 + JPEG Q85 encode)
-- $t_{\text{dst\_remain}}$ tracking destination remainder duration (~0.8 ms)
-- $t_{\text{dst\_full}}$ tracking destination full preprocessing duration (~67 ms)
+Before the validated adaptive runs below, three issues in the live pipeline were resolved:
+1. **Redundant full-pixel source decode (`source_node.py`):** An unused `Image.open(...).convert("RGB")` input check decoded the full image on every request (adding ~680+ ms on `destination` requests and double-decoding `source_thumbnail` requests). Replacing it with header-only size validation cut steady `51.1 Mbps` `destination` latency from ~1.4 s down to **503.5 ms**.
+2. **TBF burst spikes (`placement_policy.py`):** Ignoring `< 100 KB` transfers with `< 30 ms` wire time for upward updates eliminated false 30–47 Mbps readings when thumbnails drained inside `tc-tbf`'s burst buffer.
+3. **Slow switch-back & upward detection (`placement_policy.py`, `destination_node.py`):** Added asymmetric downward EMA (`ema_alpha_down = 0.75`, `sharp_drop_alpha = 0.9`) and periodic `128 KB` probes (`POST /probe` every 5 `source_thumbnail` decisions).
 
-**1. Full End-to-End Sweep ($N=10$ trials per cell, `phase_b_sweep.py`):**
-Source throttled at `--cpus=0.1` (`10000 100000`), testing all 6 bandwidth points:
+**1. Localized End-to-End Sweep ($N=20$ trials per cell, `results/phase_b_sweep.csv`):**
+Source throttled at `--cpus=0.1` (`10000 100000`), sweeping 10 bandwidths including dense 14–20 Mbps points around `BW*` (600 recorded requests):
 
 | BW (Kbps) | Label | `src_thumb` Median (ms) | `destination` Median (ms) | `adaptive` Median (ms) | Fixed Winner | Adaptive Decision |
 |---|---|---|---|---|---|---|
-| **1,598** | 0.10× $BW^*$ | 4,623.0 | 9,960.6 | **7,169.7** | `src_thumbnail` | **100% thumbnail** |
-| **3,196** | 0.21× $BW^*$ | 4,389.7 | 6,105.8 | **3,658.8** | `src_thumbnail` | **100% thumbnail** |
-| **6,393** | 0.42× $BW^*$ | 2,347.3 | 3,255.4 | **2,940.6** | `src_thumbnail` | 4/10 thumbnail (transitioning) |
-| **12,786** | 0.84× $BW^*$ | 2,370.0 | 2,137.2 | **2,165.4** | `destination` | **100% destination** |
-| **25,572** | 1.67× $BW^*$ | 3,337.6 | 1,761.3 | **1,752.6** | `destination` | **100% destination** |
-| **51,144** | 3.35× $BW^*$ | 2,400.5 | 1,407.5 | **1,371.8** | `destination` | **100% destination** |
+| **3,196** | 0.21× $BW^*$ | 1,402.5 | 3,948.1 | **1,569.8** | `src_thumbnail` | **20/20 thumbnail** |
+| **6,393** | 0.42× $BW^*$ | 1,399.4 | 2,140.0 | **1,708.3** | `src_thumbnail` | **20/20 thumbnail** |
+| **12,786** | 0.84× $BW^*$ | 1,686.6 | 1,469.5 | **1,208.8** | `destination` | 17/20 `destination` (switches at Req 4 probe) |
+| **14,000** | 0.92× $BW^*$ | 1,390.0 | 1,155.5 | **1,099.0** | `destination` | **20/20 destination** |
+| **15,000** | 0.98× $BW^*$ | 1,844.6 | 1,586.9 | **1,126.8** | `destination` | 17/20 `destination` |
+| **16,000** | 1.05× $BW^*$ | 4,177.3 | 1,044.9 | **1,097.9** | `destination` | 18/20 `destination` |
+| **18,000** | 1.18× $BW^*$ | 1,466.2 | 899.8 | **938.4** | `destination` | **20/20 destination** |
+| **20,000** | 1.31× $BW^*$ | 2,179.1 | 838.5 | **899.2** | `destination` | 17/20 `destination` |
+| **25,572** | 1.67× $BW^*$ | 1,557.7 | 690.3 | **731.1** | `destination` | 17/20 `destination` |
+| **51,144** | 3.35× $BW^*$ | 1,409.3 | 503.5 | **497.2** | `destination` | 17/20 `destination` |
+
+**Empirical $1/BW$ crossover:** **~8,175 Kbps (8.18 Mbps)**.
 
 ![Phase B: Latency vs. Bandwidth](results/plots/phase_b_latency_vs_bandwidth.png)
 
-**2. Dynamic Bandwidth Transition Trace (`phase_b_transition.py`):**
-In a trace stepping across $BW^*$ without policy reset:
-- **Phase 1 (3,196 Kbps):** Chose `source_thumbnail` 100% of the time.
-- **Phase 2 (25,572 Kbps):** Detected link speed increase and cleanly switched from `source_thumbnail` to `destination` within 3 requests, remaining completely stable at `destination` without oscillation.
-- **Phase 3 (3,196 Kbps):** Successfully tracked bandwidth decrease back toward lower speeds.
+**2. Dynamic Bandwidth Transition Trace (`results/phase_b_transition.csv`, $N=10$ per step):**
+Stepping across $BW^*$ (`3,196 -> 25,572 -> 3,196 Kbps`) without policy reset:
+- **Step 1 (3,196 Kbps, Req 1–10):** Chose `source_thumbnail` **10/10** (`1,132–6,343 ms`; `[PROBE]` on Req 6).
+- **Step 2 (25,572 Kbps, Req 11–20):** `[PROBE]` fired on **Req 11** (`est = 30,325 Kbps`), immediately switching to `destination` (**10/10** `destination`, `609–819 ms`).
+- **Step 3 (3,196 Kbps, Req 21–30):** Req 21 (`destination`, `3,967 ms`) triggered the sharp-drop EMA (`est: 25,211 -> 5,240 Kbps`), switching back to `source_thumbnail` on **Req 22** (1-request lag, `9/10` `source_thumbnail`, `1,204–1,926 ms`). Total switches: **2** (0 oscillations).
 
 ![Phase B: Dynamic Transition Trace](results/plots/phase_b_transition_trace.png)
 
+**3. Multi-Image, Multi-Resolution & Multi-CPU Matrix (`results/phase_b_characterization.csv`, `results/phase_b_matrix.csv`):**
+Evaluated 8 images (`res_720p`, `res_1080p`, `medium_q60`, `medium`, `medium_q95`, plus 3 native 4K photos `medium1` [2746×4096], `medium2` [5607×3754], `medium3` [5152×7728]) across `--cpus=0.1` and `--cpus=0.2` (720 live matrix requests):
+
+| Image | Resolution | Raw Size | Thumb (B) | Isolated $BW^*$ (`0.1` CPU) | Isolated $BW^*$ (`0.2` CPU) |
+|---|---|---|---|---:|---:|
+| `res_720p.jpg` | 1280×719 | 184 KB | 20,499 | 8,402 Kbps | 22,893 Kbps |
+| `res_1080p.jpg` | 1920×1079 | 460 KB | 20,454 | 13,319 Kbps | 140,212 Kbps |
+| `medium_q60.jpg` | 3000×1686 | 669 KB | 20,581 | 10,004 Kbps | 214,413 Kbps |
+| `medium.jpg` | 3000×1686 | 1.41 MB | 20,484 | 5,510 Kbps *(15,271 baseline)* | 21,673 Kbps |
+| `medium_q95.jpg` | 3000×1686 | 2.15 MB | 20,456 | 25,809 Kbps | 275,950 Kbps |
+| `medium1.jpg` | 2746×4096 | 3.33 MB | 19,540 | 6,853 Kbps | 27,355 Kbps |
+| `medium2.jpg` | 5607×3754 | 2.99 MB | 17,583 | 5,157 Kbps | 14,287 Kbps |
+| `medium3.jpg` | 5152×7728 | 4.84 MB | 21,325 | 3,777 Kbps | 13,704 Kbps |
+
+- **CPU quota effect:** Doubling source CPU from `0.1` to `0.2` shifts `medium.jpg`'s live crossover from `~8.18 Mbps` into `14–25.6 Mbps`, and raises `medium3.jpg`'s live crossover to `14.79 Mbps` (empirical $1/BW$ fit).
+- **Bytes-per-pixel vs. decode cost:** Increasing JPEG quality (`Q60` → `Q95` at 3000×1686) raises $BW^*$ sharply, whereas efficiently compressed 21–40 MP images (`medium2`, `medium3`) incur `5.85–12.85 s` source decode time at `0.1` CPU, pulling their crossover *down* (`4.20 Mbps` live on `medium2` at `0.1` CPU).
+
+![Phase B: Multi-Image & Multi-CPU Matrix](results/plots/phase_b_multi_image_matrix.png)
+
 ### Limitations
 
-- Phase B uses one image and 10 trials per cell, and the end-to-end sweep covers one throttle level (0.1 CPU).
-- CFS throttling is bursty and is not an exact model of an embedded CPU.
-- tc-tbf does not model WiFi/LTE effects such as packet retransmissions or rate adaptation.
-- The sweep bandwidth grid was designed around the uncorrected BW*, and no points lie between 12,786 and 25,572 Kbps.
-- Phase A and Phase B absolute latencies are not comparable due to thread count change.
+- CFS throttling produces heavy right-skewed tail stalls under `0.1` CPU (e.g., `19.3 s` median `source_thumbnail` on `medium1` at 3.2 Mbps), making median + IQR necessary and differing from real embedded CPU determinism.
+- `tc-tbf`'s burst scales as `rate / 50 Hz` (~128 KB at `51.1 Mbps`), matching our `128 KB` probe size and preventing adaptive flips within 5–8 trials at `51.1 Mbps` on `medium_q95` (`0.1` CPU) and `medium3` (`0.2` CPU); increasing `PROBE_BYTES` to `256–512 KB` resolves high-rate burst masking.
+- `tc-tbf` does not model WiFi/LTE effects such as packet retransmissions or rate adaptation, and no real-hardware (Raspberry Pi / Jetson) experiments were run.
+- Phase A and Phase B absolute latencies are not directly comparable due to the `torch.set_num_threads` change (`2 -> 1`).
 - The thumbnail path and the destination path do not produce bit-identical tensors because of JPEG re-encoding. This does not affect latency, but it matters if classification accuracy is reported.
 
 ---
 
 ## Next steps
 
-1. **Localize the crossover:** Sweep 14,000 / 15,000 / 16,000 / 18,000 / 20,000 Kbps with `--n 20` or more (edit `BANDWIDTHS` in `phase_b_sweep.py`) and compare with the 15,271 Kbps prediction.
-2. **Wire the adaptive policy to the thumbnail mode (Completed):** `src_thumbnail` is now a first-class placement option in `placement_policy.py` with $B_{\text{src}} = \text{thumbnail bytes} \approx 20.5\text{ KB}$. Both static bandwidth sweeps and dynamic transition traces across $BW^*$ have been executed and plotted.
-3. **Characterize BW* across inputs:** Vary resolution (720p, 1080p, 4K), JPEG quality (Q50-Q95), and `--cpus`. To leading order, resolution should have little effect on BW* (bytes and decode time both scale with pixel count), while throttle level and bytes-per-pixel should move it.
-4. **Add more images and trials:** Report confidence intervals across diverse image categories.
-5. **Real hardware validation:** Raspberry Pi or Jetson as source and a laptop as destination over WiFi, comparing measured BW* with the cost model.
+1. **Localize the crossover (Completed):** Swept 10 points (`3,196`–`51,144 Kbps`, including `14–20 Mbps`) with `n=20` on `medium.jpg`, localizing the live crossover at `~8.18 Mbps`.
+2. **Fix slow switch-back and wire adaptive thumbnail policy (Completed):** Implemented asymmetric downward EMA, TBF burst guard, and `128 KB` `/probe` pings; verified 1-request downward switch-back and immediate upward probe switching with 0 oscillations.
+3. **Characterize BW* across images, resolutions, qualities, and CPU quotas (Completed):** Evaluated 8 images (`720p`, `1080p`, `Q60/Q85/Q95`, and 3 native 4K photos) across `--cpus=0.1` and `--cpus=0.2` (isolated characterization + 720-row live matrix).
+4. **High-rate probe sizing:** Increase default `PROBE_BYTES` to `256–512 KB` when operating above `40 Mbps` so probes always exceed `tc-tbf`'s 20 ms burst buffer.
+5. **Real hardware validation (optional / post-course):** Run `source_node.py` on a Raspberry Pi or Jetson and `destination_node.py` on a laptop over WiFi, comparing measured $BW^*$ with the cost model.
 6. **Other pipelines:** The cost model applies wherever the two paths have different wire payloads (video keyframe extraction, audio features, point-cloud downsampling, tokenization and embedding).
 
 ---
@@ -568,5 +600,5 @@ In a trace stepping across $BW^*$ without policy reset:
 | **1** | Runnable baseline: containers, fixed paths, ResNet-18, COCO downloader, equivalence check (20/20 pass) | Complete |
 | **2-6** | Pilot runs, policy tuning, stable-bandwidth and transition experiments (100 transition images, 0 switches) | Superseded (ran before Week 7 fixes; per-image probe design) |
 | **7** | Bug fixes, validated Phase A sweep (300 requests, 0 errors) | Complete |
-| **7+** | Phase B: compressive workload, isolated timing, BW* computation, end-to-end sweep | Complete (fixed-mode comparison) |
-| **8** | Final report, presentation, live demo (due December 15, 2026) | Complete (Phase B adaptive wired to thumbnail mode & validated across sweep and dynamic transitions) |
+| **7+** | Phase B: compressive workload, isolated timing, BW* computation, end-to-end sweep | Complete |
+| **8** | Switch-back & burst-guard fixes, localized `n=20` sweep, 8-image × 2-CPU matrix, plots, final report & demo (due December 15, 2026) | Complete (experiments & plots ready for Dec 15 report/demo) |

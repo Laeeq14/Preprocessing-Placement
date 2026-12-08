@@ -162,15 +162,15 @@ def run_trials(image_bytes: bytes, bw_kbps: int, n_trials: int):
     reset_shaper(bw_kbps)
 
     # Warmup (discarded)
-    send_image("source",      image_bytes)
-    send_image("destination", image_bytes)
+    send_image("source_thumbnail", image_bytes)
+    send_image("destination",      image_bytes)
 
     t_src_list = []
     t_dst_list = []
 
     for i in range(n_trials):
-        t_src = send_image("source",      image_bytes)
-        t_dst = send_image("destination", image_bytes)
+        t_src = send_image("source_thumbnail", image_bytes)
+        t_dst = send_image("destination",      image_bytes)
         t_src_list.append(t_src)
         t_dst_list.append(t_dst)
         print(f"    trial {i+1}: t_src={t_src*1000:.1f} ms  "
@@ -252,10 +252,10 @@ def main():
     t_dst_full   = dst["t_dst_full_median_s"]
     t_dst_remain = dst["t_dst_remain_median_s"]
     B_raw        = src["thumb_bytes"]
-    B_tensor     = src["tensor_bytes"]
+    B_dst_wire   = src["image_bytes"]
 
     delta_t_s = (t_src + t_dst_remain) - t_dst_full  # positive = source slower
-    delta_B   = B_raw - B_tensor                      # negative = thumbnail smaller
+    delta_B   = B_raw - B_dst_wire                    # negative = thumbnail smaller
 
     print(f"\n[parameters from JSON]")
     print(f"  t_src         = {t_src*1000:.2f} ms")
@@ -263,7 +263,7 @@ def main():
     print(f"  t_dst_remain  = {t_dst_remain*1000:.2f} ms")
     print(f"  Δt            = {delta_t_s*1000:+.2f} ms")
     print(f"  B_raw (thumb) = {B_raw:,} bytes")
-    print(f"  B_tensor      = {B_tensor:,} bytes")
+    print(f"  B_dst (JPEG)  = {B_dst_wire:,} bytes")
     print(f"  ΔB            = {delta_B:,} bytes")
 
     if delta_t_s <= 0 or delta_B >= 0:
